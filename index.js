@@ -76,14 +76,25 @@ export function uninstall() {
         let active = false;
         let notified = false;
         let nativePlayed = false;
-        let pending;
+        let pending, source, player;
+        function bindAudio() {
+            const audio = sound();
+            if (source === audio) return;
+            source?.removeEventListener('play', onPlay);
+            source = audio;
+            player?.pause();
+            player = null;
+            if (settings.endSound) source?.addEventListener('play', onPlay);
+        }
         const subscriptions = [];
 
         async function playSound(test = false) {
             try {
                 const audio = sound();
                 if (!audio) throw new Error('Missing audio_message_sound');
-                const player = audio.cloneNode(true);
+                bindAudio();
+                player ??= audio.cloneNode(true);
+                player.currentTime = 0;
                 player.volume = 0.8;
                 await player.play();
             } catch (error) {
@@ -93,7 +104,7 @@ export function uninstall() {
         }
 
         function onPlay(event) {
-            if (event.target === sound() && (active || pending)) nativePlayed = true;
+            if (event.target === source && (active || pending)) nativePlayed = true;
         }
 
         function flushSound() {
@@ -106,6 +117,7 @@ export function uninstall() {
         function onStart(type, options, dryRun) {
             if (dryRun || (active && type === 'quiet')) return;
             flushSound();
+            bindAudio();
             active = true;
             notified = nativePlayed = false;
         }
@@ -115,7 +127,9 @@ export function uninstall() {
             active = false;
             notified = true;
             // Streaming may play the built-in sound shortly after UI unlock.
-            if (settings.endSound && !nativePlayed) pending = window.setTimeout(flushSound, 300);
+            if (!settings.endSound || nativePlayed) return;
+            if (context.powerUserSettings?.play_message_sound === false) void playSound();
+            else pending = window.setTimeout(flushSound, 300);
         }
 
         function subscribe(name, handler) {
@@ -125,25 +139,42 @@ export function uninstall() {
             subscriptions.push(() => bus.removeListener(event, handler));
         }
 
-        document.addEventListener('play', onPlay, true);
-        subscribe('GENERATION_STARTED', onStart);
-        subscribe('GENERATION_ENDED', onEnd);
-        subscribe('GENERATION_STOPPED', () => { if (active) onEnd(); });
+        function stopSound() {
+            window.clearTimeout(pending);
+            pending = null;
+            active = notified = nativePlayed = false;
+            source?.removeEventListener('play', onPlay);
+            source = null;
+            player?.pause();
+            player = null;
+            subscriptions.splice(0).forEach(unsubscribe => unsubscribe());
+        }
 
+        function syncSound() {
+            stopSound();
+            if (!settings.endSound) return;
+            bindAudio();
+            subscribe('GENERATION_STARTED', onStart);
+            subscribe('GENERATION_ENDED', onEnd);
+            subscribe('GENERATION_STOPPED', () => { if (active) onEnd(); });
+        }
+
+        syncSound();
         const originalError = toastrApi.error;
 
         function enforceVisibleLimit() {
             const container = document.getElementById('toast-container');
             if (!container) return;
 
-            const errors = Array.from(container.children)
-                .filter((element) => element.classList.contains('toast-error'));
-            const excess = errors.length - settings.maxVisible;
-            if (excess <= 0) return;
-
-            // Remove only the oldest error toasts. Other notification types are untouched.
-            for (let index = 0; index < excess; index++) {
-                const oldest = errors[index];
+            const children = container.children;
+            const newestFirst = toastrApi.options?.newestOnTop !== false;
+            let count = 0;
+            for (let i = 0; i < children.length;) {
+                const oldest = children[newestFirst ? i : children.length - 1 - i];
+                if (!oldest.classList.contains('toast-error') || ++count <= settings.maxVisible) {
+                    i++;
+                    continue;
+                }
                 try {
                     if (typeof toastrApi.clear === 'function') {
                         // Let Toastr cancel its timer, then remove immediately so
@@ -180,7 +211,11 @@ export function uninstall() {
             return result;
         }
 
-        toastrApi.error = wrappedError;
+        function syncErrors() {
+            if (settings.enabled && toastrApi.error === originalError) toastrApi.error = wrappedError;
+            if (!settings.enabled && toastrApi.error === wrappedError) toastrApi.error = originalError;
+        }
+        syncErrors();
 
         const panelId = 'sticky_error_toast_settings';
         const panelHtml = `
@@ -249,6 +284,7 @@ export function uninstall() {
 
             $panel.find('#set_end_sound').prop('checked', settings.endSound).on('change', function () {
                 settings.endSound = this.checked;
+                syncSound();
                 if (typeof saveSettings === 'function') saveSettings();
             });
             $panel.find('#set_sound_test').on('click', () => playSound(true));
@@ -259,6 +295,7 @@ export function uninstall() {
 
             $enabled.on('change', function () {
                 settings.enabled = this.checked;
+                syncErrors();
                 if (typeof saveSettings === 'function') saveSettings();
             });
 
@@ -283,23 +320,28 @@ export function uninstall() {
             return true;
         }
 
-        // The extension settings container may be added shortly after the script loads.
-        let attempts = 0;
-        const mountTimer = window.setInterval(() => {
-            attempts += 1;
-            if (mountSettings() || attempts >= 40) {
-                window.clearInterval(mountTimer);
-                if (attempts >= 40 && !document.getElementById(panelId)) {
-                    console.warn('[Sticky Error Toast] Could not find the Extensions settings container.');
-                }
+        let attempts = 0, mountTimer;
+        const ready = events?.APP_READY;
+        function cancelMount() {
+            window.clearTimeout(mountTimer);
+            if (ready) bus?.removeListener(ready, tryMount);
+        }
+        function tryMount() {
+            window.clearTimeout(mountTimer);
+            if (mountSettings() || ++attempts >= 8) {
+                cancelMount();
+                return;
             }
-        }, 250);
+            mountTimer = window.setTimeout(tryMount, Math.min(2000, 250 * 2 ** attempts));
+        }
+        if (!mountSettings()) {
+            mountTimer = window.setTimeout(tryMount, 250);
+            if (ready) bus?.on(ready, tryMount);
+        }
 
         window.__stickyErrorToastDispose = () => {
-            window.clearInterval(mountTimer);
-            window.clearTimeout(pending);
-            document.removeEventListener('play', onPlay, true);
-            subscriptions.forEach(unsubscribe => unsubscribe());
+            cancelMount();
+            stopSound();
             if (toastrApi.error === wrappedError) {
                 toastrApi.error = originalError;
             }
