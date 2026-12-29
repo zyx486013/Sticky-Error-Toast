@@ -3,10 +3,28 @@
  * Sticky errors and generation end sounds. Success/info/warning notifications are untouched.
  */
 
-(() => {
-    'use strict';
+const EXTENSION_KEY = 'sticky_error_toast';
+let cleaning = false;
 
-    const EXTENSION_KEY = 'sticky_error_toast';
+// SillyTavern saves settings and reloads after either hook.
+// Delete the whole namespace, including fields from earlier versions.
+export function cleanSettings() {
+    cleaning = true;
+    const settings = window.SillyTavern.getContext().extensionSettings;
+    delete settings[EXTENSION_KEY];
+    window.__stickyErrorToastDispose?.();
+}
+
+export function uninstall() {
+    cleanSettings();
+    const settings = window.SillyTavern.getContext().extensionSettings;
+    const folder = decodeURIComponent(new URL('.', import.meta.url).pathname.split('/').at(-2));
+    if (Array.isArray(settings.disabledExtensions)) {
+        settings.disabledExtensions = settings.disabledExtensions.filter(name => name !== 'third-party/' + folder);
+    }
+}
+
+(() => {
     const DEFAULTS = {
         enabled: true,
         endSound: true,
@@ -20,6 +38,8 @@
     };
 
     function initialize() {
+        // A hook can import the module while disabled, before jQuery ready.
+        if (cleaning) return;
         const st = window.SillyTavern || globalThis.SillyTavern;
         if (!st || typeof st.getContext !== 'function') {
             console.error('[Sticky Error Toast] SillyTavern context is unavailable.');
