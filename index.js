@@ -1,6 +1,6 @@
 /*
  * Sticky Error Toast for SillyTavern
- * Only modifies toastr.error. Success/info/warning notifications are untouched.
+ * Sticky errors and generation end sounds. Success/info/warning notifications are untouched.
  */
 
 (() => {
@@ -9,6 +9,7 @@
     const EXTENSION_KEY = 'sticky_error_toast';
     const DEFAULTS = {
         enabled: true,
+        endSound: true,
         duration: 0,       // 0 = sticky / no auto-dismiss
         maxVisible: 5,     // oldest error toast is removed when this limit is exceeded
     };
@@ -48,6 +49,66 @@
         settings.duration = clampInt(settings.duration, 0, 60000, DEFAULTS.duration);
         settings.maxVisible = clampInt(settings.maxVisible, 1, 10, DEFAULTS.maxVisible);
         extensionSettings[EXTENSION_KEY] = settings;
+
+        const bus = context.eventSource;
+        const events = context.eventTypes || context.event_types;
+        const sound = () => document.getElementById('audio_message_sound');
+        let active = false;
+        let notified = false;
+        let nativePlayed = false;
+        let pending;
+        const subscriptions = [];
+
+        async function playSound(test = false) {
+            try {
+                const audio = sound();
+                if (!audio) throw new Error('Missing audio_message_sound');
+                const player = audio.cloneNode(true);
+                player.volume = 0.8;
+                await player.play();
+            } catch (error) {
+                console.warn('[Sticky Error Toast] Sound failed:', error);
+                if (test) toastrApi.warning('请检查网站声音权限和酒馆提示音文件。');
+            }
+        }
+
+        function onPlay(event) {
+            if (event.target === sound() && (active || pending)) nativePlayed = true;
+        }
+
+        function flushSound() {
+            if (!pending) return;
+            window.clearTimeout(pending);
+            pending = null;
+            if (settings.endSound && !nativePlayed) void playSound();
+        }
+
+        function onStart(type, options, dryRun) {
+            if (dryRun || (active && type === 'quiet')) return;
+            flushSound();
+            active = true;
+            notified = nativePlayed = false;
+        }
+
+        function onEnd() {
+            if (notified) return;
+            active = false;
+            notified = true;
+            // Streaming may play the built-in sound shortly after UI unlock.
+            if (settings.endSound && !nativePlayed) pending = window.setTimeout(flushSound, 300);
+        }
+
+        function subscribe(name, handler) {
+            if (!bus || !events?.[name]) return;
+            const event = events[name];
+            bus.on(event, handler);
+            subscriptions.push(() => bus.removeListener(event, handler));
+        }
+
+        document.addEventListener('play', onPlay, true);
+        subscribe('GENERATION_STARTED', onStart);
+        subscribe('GENERATION_ENDED', onEnd);
+        subscribe('GENERATION_STOPPED', () => { if (active) onEnd(); });
 
         const originalError = toastrApi.error;
 
@@ -112,6 +173,12 @@
                     <div class="inline-drawer-content">
                         <div class="flex-container flexFlowColumn">
                             <label class="checkbox_label">
+                                <input id="set_end_sound" type="checkbox" />
+                                <span>生成结束时播放提示音（包括手动停止和报错）</span>
+                            </label>
+                            <small>前后台均提醒。建议关闭酒馆原生消息提示音，避免重复播放。</small>
+                            <button id="set_sound_test" type="button" class="menu_button">试听提示音</button>
+                            <label class="checkbox_label">
                                 <input id="set_enabled" type="checkbox" />
                                 <span>启用错误通知常驻</span>
                             </label>
@@ -160,6 +227,12 @@
             const $duration = $panel.find('#set_duration');
             const $maxVisible = $panel.find('#set_max_visible');
 
+            $panel.find('#set_end_sound').prop('checked', settings.endSound).on('change', function () {
+                settings.endSound = this.checked;
+                if (typeof saveSettings === 'function') saveSettings();
+            });
+            $panel.find('#set_sound_test').on('click', () => playSound(true));
+
             $enabled.prop('checked', settings.enabled);
             $duration.val(String(settings.duration));
             $maxVisible.val(String(settings.maxVisible));
@@ -204,6 +277,9 @@
 
         window.__stickyErrorToastDispose = () => {
             window.clearInterval(mountTimer);
+            window.clearTimeout(pending);
+            document.removeEventListener('play', onPlay, true);
+            subscriptions.forEach(unsubscribe => unsubscribe());
             if (toastrApi.error === wrappedError) {
                 toastrApi.error = originalError;
             }
@@ -212,7 +288,7 @@
             delete window.__stickyErrorToastDispose;
         };
 
-        console.info('[Sticky Error Toast] Loaded. Error notifications only; default duration: sticky; max visible: 5.');
+        console.info('[Sticky Error Toast] Loaded. Sticky errors and generation end sound.');
     }
 
     if (window.jQuery) {
